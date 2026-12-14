@@ -1,0 +1,150 @@
+name: Instabox Cloud Keepalive
+
+on:
+  schedule:
+    - cron: '4,14,24,34,44,54 * * * *'
+  workflow_dispatch:
+    inputs:
+      hold_seconds:
+        description: 'Seconds to hold SSH keepalive session open (0-270)'
+        required: false
+        default: '240'
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: instabox-cloud-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Keepalive and health verification
+        shell: bash
+        env:
+          INSTABOX_SSH: ${{ secrets.INSTABOX_SSH }}
+          INSTABOX_PORT: ${{ secrets.INSTABOX_PORT }}
+          ROUTER_HEALTH_URL: ${{ secrets.ROUTER_HEALTH_URL }}
+          INPUT_HOLD_SECONDS: ${{ inputs.hold_seconds || '240' }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$INSTABOX_SSH" || -z "$INSTABOX_PORT" || -z "$ROUTER_HEALTH_URL" ]]; then
+            echo "ERROR: Missing required encrypted secrets."
+            exit 1
+          fi
+
+          echo "::add-mask::$INSTABOX_SSH"
+          echo "::add-mask::$INSTABOX_PORT"
+          echo "::add-mask::$ROUTER_HEALTH_URL"
+          if [[ "$INSTABOX_SSH" == *"@"* ]]; then
+            echo "::add-mask::${INSTABOX_SSH#*@}"
+            echo "::add-mask::${INSTABOX_SSH%@*}"
+          fi
+
+          RAW_HOLD="${INPUT_HOLD_SECONDS:-240}"
+          if [[ "$RAW_HOLD" =~ ^[0-9]+$ ]]; then
+            HOLD_SECONDS="$RAW_HOLD"
+          else
+            HOLD_SECONDS=240
+          fi
+          if (( HOLD_SECONDS < 0 )); then HOLD_SECONDS=0; fi
+          if (( HOLD_SECONDS > 270 )); then HOLD_SECONDS=270; fi
+
+          ssh_exec() {
+            local remote_cmd="$1"
+            local attempt=1
+            while (( attempt <= 3 )); do
+              if ssh \
+                -o BatchMode=yes \
+                -o StrictHostKeyChecking=no \
+                -o UserKnownHostsFile=/dev/null \
+                -o LogLevel=ERROR \
+                -o ConnectTimeout=25 \
+                -o ServerAliveInterval=30 \
+                -o ServerAliveCountMax=8 \
+                -p "$INSTABOX_PORT" \
+                "$INSTABOX_SSH" \
+                "$remote_cmd"; then
+                return 0
+              fi
+              echo "SSH attempt ${attempt}/3 failed; sleeping 10s..."
+              sleep 10
+              attempt=$((attempt + 1))
+            done
+            return 1
+          }
+
+          check_router_health() {
+            local attempt=1
+            while (( attempt <= 3 )); do
+              local code
+              code=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 "$ROUTER_HEALTH_URL" || echo "000")
+              if [[ "$code" == "200" ]]; then
+                return 0
+              fi
+              echo "Router health check attempt ${attempt}/3 returned HTTP ${code}; sleeping 8s..."
+              sleep 8
+              attempt=$((attempt + 1))
+            done
+            return 1
+          }
+
+          echo "Checking remote services and local health..."
+          ssh_exec '
+            set -euo pipefail
+            e=$(systemctl is-active wingo-engine 2>/dev/null || true)
+            t=$(systemctl is-active wingo-tunnel 2>/dev/null || true)
+            if [[ "$e" != "active" || "$t" != "active" ]]; then
+              echo "Service inactive (engine=${e:-unknown}, tunnel=${t:-unknown}); restarting..."
+              sudo -n systemctl restart wingo-engine wingo-tunnel
+            fi
+
+            ok=0
+            for _ in $(seq 1 25); do
+              code=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 3 http://127.0.0.1:3000/api/health || echo "000")
+              if [[ "$code" == "200" ]]; then
+                ok=1
+                break
+              fi
+              sleep 1
+            done
+
+            if [[ "$ok" != "1" ]]; then
+              echo "ERROR: Local health endpoint did not return 200 OK within 25s."
+              exit 1
+            fi
+
+            e_after=$(systemctl is-active wingo-engine 2>/dev/null || echo inactive)
+            t_after=$(systemctl is-active wingo-tunnel 2>/dev/null || echo inactive)
+            echo "Local check: 200 OK (engine=${e_after}, tunnel=${t_after})"
+            [[ "$e_after" == "active" && "$t_after" == "active" ]]
+          '
+
+          echo "Verifying public router health..."
+          if ! check_router_health; then
+            echo "Public router health failed despite local 200 OK; restarting wingo-tunnel..."
+            ssh_exec "sudo -n systemctl restart wingo-tunnel"
+            sleep 15
+            if ! check_router_health; then
+              echo "ERROR: Public router health check failed after tunnel restart."
+              exit 1
+            fi
+          fi
+          echo "Public router health: 200 OK"
+
+          if (( HOLD_SECONDS > 0 )); then
+            echo "Holding SSH session open for ${HOLD_SECONDS}s..."
+            ssh_exec "sleep ${HOLD_SECONDS} && e=\$(systemctl is-active wingo-engine 2>/dev/null || echo inactive) && t=\$(systemctl is-active wingo-tunnel 2>/dev/null || echo inactive) && echo \"Post-hold: engine=\${e}, tunnel=\${t}\" && [[ \"\$e\" == \"active\" && \"\$t\" == \"active\" ]]"
+          fi
+
+          echo "Re-checking public router health..."
+          if ! check_router_health; then
+            echo "ERROR: Final public router health check failed."
+            exit 1
+          fi
+
+          echo "Status: OK | engine=active | tunnel=active | router=200"
